@@ -30,7 +30,7 @@ The session owns coordinator election from the room view, playback-command routi
 
 Chalet's Worker is only the rendezvous: it stamps the room view (roster, coordinator term, control policy) and relays handshakes. The coordinator browser owns the playback timeline.
 
-See the [standalone HTML example](../../examples/peer-media-poc/README.md).
+See the [standalone HTML example](examples/peer-media-poc/README.md).
 
 Run unit tests with `bun run test:peer-media` from the workspace root (also chained into root `test`).
 

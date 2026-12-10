@@ -23,12 +23,15 @@
   },
   "scripts": {
     "build": "bun build.ts && tsc -p tsconfig.json",
-    "test": "bun test"
+    "test": "bun test",
+    "poc": "bun examples/peer-media-poc/server.ts",
+    "test:poc": "node examples/peer-media-poc/probe.mjs"
   },
   "dependencies": {
     "webtorrent": "^3.0.21"
   },
   "devDependencies": {
+    "bittorrent-tracker": "^11.2.3",
     "typescript": "^7.0.2"
   }
 }

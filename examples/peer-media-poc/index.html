@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Peer Media</title>
+<h1>Peer Media</h1>
+<video id="video" playsinline muted width="640"></video>
+<p><label>Room code <input id="room" value="demo-1"></label> <button id="join">Join</button> <button id="leave">Leave</button></p>
+<p><label>Video file <input id="file" type="file" accept="video/mp4,video/webm"></label> <button id="share">Share</button></p>
+<p><button id="play">Play</button> <button id="pause">Pause</button>
+<label>Seconds <input id="seconds" type="number" min="0" value="5"></label> <button id="seek">Seek</button> <button id="audio">Toggle local audio</button></p>
+<output id="status"></output><p id="error" role="alert"></p>
+<script type="module">
+  import { createPeerMediaSession } from '/assets/peer-media.js';
+  import { createWebSocketRendezvous } from '/assets/rendezvous.js';
+  const $ = id => document.getElementById(id);
+  const video = $('video');
+  const { trackerPort } = await (await fetch('/config.json')).json();
+  const session = createPeerMediaSession({
+    video, rendezvous: createWebSocketRendezvous(`ws://${location.host}/signal`),
+    trackerUrl: `ws://${location.hostname}:${trackerPort}`, iceServers: [],
+    serviceWorkerUrl: '/webtorrent-sw.js', canControl: () => true,
+  });
+  // Debug access is opt-in (?debug=1): the probe opens it, players never see a live session on window.
+  if (new URLSearchParams(location.search).has('debug')) window.peerMedia = session;
+  function render() {
+    const state = session.getSnapshot();
+    const stats = session.getStats();
+    $('status').textContent = `${state.status} | ${state.peerCount} room peers | ${stats.peers} swarm links | ${state.media?.filename ?? 'no video'} | ${video.currentTime.toFixed(2)}s | ${state.transfer.state === 'error' ? state.transfer.message : state.autoplayBlocked ? 'Autoplay blocked' : state.transfer.state}`;
+  }
+  session.subscribe(render);
+  video.addEventListener('timeupdate', render);
+  const bind = (id, action) => $(id).onclick = async () => {
+    $('error').textContent = '';
+    try { await action(); } catch (error) { $('error').textContent = error.message; }
+  };
+  bind('join', () => session.join($('room').value.trim()));
+  bind('leave', () => session.leave());
+  bind('share', () => {
+    const file = $('file').files[0];
+    if (!file) throw new Error('Select a video file first');
+    return session.share(file);
+  });
+  bind('play', () => session.play());
+  bind('pause', () => session.pause());
+  bind('seek', () => session.seek($('seconds').valueAsNumber));
+  bind('audio', () => { video.muted = !video.muted; if (session.getSnapshot().playback.playing) return video.play(); });
+  render();
+</script>
+</html>
