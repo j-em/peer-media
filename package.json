@@ -3,7 +3,9 @@
   "version": "0.1.0",
   "type": "module",
   "description": "Peer-shared video and synchronized playback session for the browser.",
-  "files": ["dist"],
+  "files": [
+    "dist"
+  ],
   "main": "./dist/peer-media.js",
   "module": "./dist/peer-media.js",
   "types": "./dist/index.d.ts",
@@ -25,7 +27,8 @@
     "build": "bun build.ts && tsc -p tsconfig.json",
     "test": "bun test",
     "poc": "bun examples/peer-media-poc/server.ts",
-    "test:poc": "node examples/peer-media-poc/probe.mjs"
+    "test:poc": "node examples/peer-media-poc/probe.mjs",
+    "prepublishOnly": "bun run build"
   },
   "dependencies": {
     "webtorrent": "^3.0.21"
@@ -33,5 +36,10 @@
   "devDependencies": {
     "bittorrent-tracker": "^11.2.3",
     "typescript": "^7.0.2"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/j-em/peer-media.git"
   }
 }
