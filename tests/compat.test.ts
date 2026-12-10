@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test';
-import { compatOf, COMPAT_TIMEOUT_MS, type ProbeOutcome } from '../src/index';
+import { assembleProbeResult, compatOf, COMPAT_TIMEOUT_MS, type ProbeOutcome } from '../src/index';
 
 /** A file that decodes, has a duration and one audio track. */
 const good: ProbeOutcome = { readyState: 4, duration: 92.5, errorCode: null, audioTrackCount: 1 };
@@ -43,5 +43,27 @@ describe('compatOf', () => {
 
   it('keeps the probe inside the four second bound', () => {
     expect(COMPAT_TIMEOUT_MS).toBeLessThanOrEqual(4_000);
+  });
+});
+
+describe('assembleProbeResult', () => {
+  it('carries the outcome, dimensions and codec through with the compatOf verdict', () => {
+    const detailed = assembleProbeResult(good, 1920, 1080, 'MP4');
+    expect(detailed.compat).toEqual(compatOf(good, 'MP4'));
+    expect(detailed.outcome).toEqual({ ...good, videoWidth: 1920, videoHeight: 1080, codec: 'MP4' });
+  });
+
+  it('keeps the failure verdict and reads missing dimensions as zero', () => {
+    const refused: ProbeOutcome = { readyState: 0, duration: NaN, errorCode: 4, audioTrackCount: null };
+    const detailed = assembleProbeResult(refused, 0, 0, 'MKV');
+    expect(detailed.compat).toEqual(compatOf(refused, 'MKV'));
+    expect(detailed.outcome).toEqual({ ...refused, videoWidth: 0, videoHeight: 0, codec: 'MKV' });
+  });
+
+  it('normalizes non-finite dimensions to zero and carries the silent verdict', () => {
+    const detailed = assembleProbeResult({ ...good, audioTrackCount: 0 }, NaN, Number.POSITIVE_INFINITY, 'WEBM');
+    expect(detailed.outcome.videoWidth).toBe(0);
+    expect(detailed.outcome.videoHeight).toBe(0);
+    expect(detailed.compat).toMatchObject({ ok: true, silent: true });
   });
 });

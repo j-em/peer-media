@@ -1,6 +1,7 @@
 import type { createPeerMediaSession } from './session';
 
-export { probeLocalFile, compatOf, COMPAT_TIMEOUT_MS, type Compat, type ProbeOutcome } from './compat';
+export { probeLocalFile, probeLocalFileDetailed, compatOf, assembleProbeResult, COMPAT_TIMEOUT_MS, type Compat, type ProbeOutcome, type DetailedProbeResult } from './compat';
+export { summarizePeerStat, type PeerStat, type PeerStatInput, type PeerLinkStates } from './controlLinks';
 // TorrentMedia stays internal: hosts drive the session, which owns transport,
 // coordinator election and clock sync. Direct transport use bypasses all three.
 export type { MediaDescriptor } from './descriptor';

@@ -11,6 +11,9 @@ declare module 'webtorrent/dist/webtorrent.min.js' {
   export type WebTorrentTorrent = {
     infoHash: string;
     magnetURI: string;
+    announce?: string[];
+    // torrent-discovery instance; internal shape, read defensively at runtime.
+    discovery?: unknown;
     numPeers: number;
     downloadSpeed: number;
     uploadSpeed: number;

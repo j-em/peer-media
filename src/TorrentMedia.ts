@@ -44,12 +44,125 @@ export type MediaStats = {
   progress: number;
 };
 
+export type TrackerState = 'pending' | 'ok' | 'error';
+
+export type TrackerStatus = { url: string; state: TrackerState; peers: number | null };
+
+/** Every announce URL starts pending until the torrent says otherwise. */
+export function createTrackerStates(urls: Iterable<string>): Map<string, TrackerState> {
+  const states = new Map<string, TrackerState>();
+  for (const url of urls) {
+    if (typeof url === 'string' && url) states.set(url, 'pending');
+  }
+  return states;
+}
+
+/**
+ * WebTorrent re-emits discovery's `trackerAnnounce` with no tracker identity,
+ * so the first announce can only clear trackers still pending; a tracker
+ * already blamed by name for a warning keeps its error.
+ */
+export function applyTrackerAnnounce(states: ReadonlyMap<string, TrackerState>): Map<string, TrackerState> {
+  const next = new Map(states);
+  for (const [url, state] of next) {
+    if (state === 'pending') next.set(url, 'ok');
+  }
+  return next;
+}
+
+function trackerWarningTexts(error: unknown, depth = 0): string[] {
+  if (depth > 4) return [];
+  if (typeof error === 'string') return error ? [error] : [];
+  if (Array.isArray(error)) return error.flatMap((entry) => trackerWarningTexts(entry, depth + 1));
+  if (error instanceof Error) {
+    const extra = error as Error & { announce?: unknown; tracker?: unknown; url?: unknown };
+    return [error.message, ...trackerWarningTexts(extra.announce, depth + 1), ...trackerWarningTexts(extra.tracker, depth + 1), ...trackerWarningTexts(extra.url, depth + 1)].filter(Boolean);
+  }
+  if (error && typeof error === 'object') {
+    const record = error as Record<string, unknown>;
+    const texts: string[] = [];
+    for (const key of ['message', 'announce', 'announceUrl', 'tracker', 'trackerUrl', 'url']) {
+      if (key in record) texts.push(...trackerWarningTexts(record[key], depth + 1));
+    }
+    return texts;
+  }
+  return [];
+}
+
+/**
+ * A warning/error blames the trackers whose URL its text names. When it names
+ * none (most websocket tracker failures), every still-pending tracker takes
+ * the error; trackers already reporting `ok` are left alone.
+ */
+export function applyTrackerWarning(
+  states: ReadonlyMap<string, TrackerState>,
+  error: unknown,
+): Map<string, TrackerState> {
+  const next = new Map(states);
+  const texts = trackerWarningTexts(error);
+  const matched = [...next.keys()].filter((url) => {
+    const bare = url.endsWith('/') ? url.slice(0, -1) : url;
+    return texts.some((text) => text.includes(url) || (bare !== url && text.includes(bare)));
+  });
+  if (matched.length) {
+    for (const url of matched) next.set(url, 'error');
+  } else {
+    for (const [url, state] of next) {
+      if (state === 'pending') next.set(url, 'error');
+    }
+  }
+  return next;
+}
+
+function trackerPeerCountValue(value: unknown): number | null {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (Array.isArray(value)) return value.length;
+  if (value instanceof Map || value instanceof Set) return value.size;
+  if (value && typeof value === 'object') return Object.keys(value).length;
+  return null;
+}
+
+/**
+ * Per-tracker peer counts from torrent-discovery internals
+ * (`discovery.tracker._trackers[]`, each with `announceUrl` and, for websocket
+ * trackers, a `peers` offer map). Best-effort only: any shape that is not
+ * there at runtime yields no entry, and this never throws.
+ */
+export function trackerPeerCounts(discovery: unknown): Map<string, number> {
+  const counts = new Map<string, number>();
+  try {
+    const root = discovery as { tracker?: { _trackers?: unknown }; _trackers?: unknown; trackers?: unknown } | null | undefined;
+    const trackers = [root?.tracker?._trackers, root?._trackers, root?.trackers].find((candidate) => Array.isArray(candidate));
+    if (!Array.isArray(trackers)) return counts;
+    for (const entry of trackers) {
+      if (!entry || typeof entry !== 'object') continue;
+      const record = entry as Record<string, unknown>;
+      const url = typeof record.announceUrl === 'string' ? record.announceUrl
+        : typeof record.url === 'string' ? record.url : null;
+      if (!url) continue;
+      const count = trackerPeerCountValue(record.peers);
+      if (count !== null) counts.set(url, count);
+    }
+  } catch { /* internals moved: counts stay unknown */ }
+  return counts;
+}
+
+function trackerPeerCountFor(counts: ReadonlyMap<string, number>, url: string): number | null {
+  const direct = counts.get(url);
+  if (direct !== undefined) return direct;
+  const bare = url.endsWith('/') ? url.slice(0, -1) : url;
+  return counts.get(bare) ?? counts.get(`${bare}/`) ?? null;
+}
+
 // WebTorrent's published types lag the browser runtime; keep the surface narrow.
 type Torrent = {
   infoHash: string;
   magnetURI: string;
   name?: string;
   length?: number;
+  announce?: string[];
+  // torrent-discovery instance after discovery starts; shape is internal, read defensively.
+  discovery?: unknown;
   numPeers: number;
   downloadSpeed: number;
   uploadSpeed: number;
@@ -85,6 +198,10 @@ export class TorrentMedia {
   private selection = 0;
   private joined = new Map<string, Torrent>();
   private seeded = new Map<string, Torrent>();
+  // Per-torrent tracker states, keyed by the torrent object itself so cleanup
+  // does not depend on the infoHash having landed yet. Deleted everywhere a
+  // torrent is dropped, and cleared on dispose.
+  private trackerStates = new Map<Torrent, Map<string, TrackerState>>();
   private activeMediaId: string | null = null;
   constructor(private readonly options: TorrentMediaOptions) {}
   private listeners = new Set<() => void>();
@@ -181,6 +298,7 @@ export class TorrentMedia {
       torrent.destroy();
       this.joined.delete(torrent.infoHash);
       this.seeded.delete(torrent.infoHash);
+      this.untrackTorrent(torrent);
       await new Promise((resolve) => setTimeout(resolve, 250));
       signal.throwIfAborted();
       torrent = await this.seedOnce(client, file, signal);
@@ -193,13 +311,59 @@ export class TorrentMedia {
     let candidate: Torrent | undefined;
     return bounded<Torrent>(signal, 120_000, 'File seeding timed out', (resolve, reject) => {
       candidate = client.seed(file, { announce: this.options.trackerUrls }, resolve);
+      this.trackTorrent(candidate);
       candidate.on('error', reject);
-    }).catch((error) => { candidate?.destroy(); throw error; });
+    }).catch((error) => { candidate?.destroy(); this.untrackTorrent(candidate); throw error; });
+  }
+
+  /** Announce URLs a torrent is actually using, falling back to the configured trackers. */
+  private announceUrlsOf(torrent: Torrent): string[] {
+    const announce = torrent.announce;
+    if (Array.isArray(announce)) {
+      const urls = announce.filter((url): url is string => typeof url === 'string');
+      if (urls.length) return urls;
+    }
+    return this.options.trackerUrls;
+  }
+
+  /**
+   * Start deriving tracker states from a torrent's own events. Idempotent:
+   * seeded/joined torrents are tracked from creation so an early
+   * `trackerAnnounce` is not missed while metadata is still landing.
+   */
+  private trackTorrent(torrent: Torrent): void {
+    if (this.trackerStates.has(torrent)) return;
+    this.trackerStates.set(torrent, createTrackerStates(this.announceUrlsOf(torrent)));
+    const applyWarning = (error: unknown) => {
+      // Diagnostics must never break the torrent's own error path: this
+      // listener runs ahead of the join/seed reject handler on 'error'.
+      try {
+        const states = this.trackerStates.get(torrent);
+        if (states) this.trackerStates.set(torrent, applyTrackerWarning(states, error));
+      } catch { /* keep prior states */ }
+    };
+    try {
+      torrent.on('trackerAnnounce', () => {
+        try {
+          const states = this.trackerStates.get(torrent);
+          if (states) this.trackerStates.set(torrent, applyTrackerAnnounce(states));
+        } catch { /* keep prior states */ }
+      });
+      // Discovery warnings are re-emitted on the torrent; tracker failures
+      // arrive there without a URL most of the time (see applyTrackerWarning).
+      torrent.on('warning', applyWarning);
+      torrent.on('error', applyWarning);
+    } catch { /* states stay pending; debugSwarm defaults missing entries to pending */ }
+  }
+
+  private untrackTorrent(torrent: Torrent | undefined): void {
+    if (torrent) this.trackerStates.delete(torrent);
   }
 
   private descriptorFor(torrent: Torrent, file: File, silent: boolean): MediaDescriptor {
     this.seeded.set(torrent.infoHash, torrent);
     this.joined.set(torrent.infoHash, torrent);
+    this.trackTorrent(torrent);
     return {
       mediaId: torrent.infoHash,
       magnetURI: torrent.magnetURI,
@@ -225,14 +389,17 @@ export class TorrentMedia {
         // The descriptor is sanitized to its infohash and name, so the tracker this
         // client is configured with is the only announce list a join ever uses.
         candidate = this.client!.add(magnet, { announce: this.options.trackerUrls }, resolve);
+        this.trackTorrent(candidate);
         candidate.on('error', reject);
-      }).catch((error) => { candidate?.destroy(); throw error; });
+      }).catch((error) => { candidate?.destroy(); this.untrackTorrent(candidate); throw error; });
       signal.throwIfAborted();
       if (torrent.infoHash !== media.mediaId) {
         torrent.destroy();
+        this.untrackTorrent(torrent);
         throw new Error('Mismatched torrent identity');
       }
       this.joined.set(media.mediaId, torrent);
+      this.trackTorrent(torrent);
     }).finally(() => {
       if (this.downloads.get(media.mediaId) === pending) this.downloads.delete(media.mediaId);
     });
@@ -297,6 +464,7 @@ export class TorrentMedia {
     if (torrent && !this.seeded.has(media.mediaId)) {
       torrent.destroy();
       this.joined.delete(media.mediaId);
+      this.untrackTorrent(torrent);
     }
     this.activeMediaId = null;
     this.setStatus({ state: 'idle' });
@@ -304,15 +472,27 @@ export class TorrentMedia {
   }
 
   /** Test hook: live swarm links and per-torrent state, including trackers. */
-  debugSwarm(): Array<{ mediaId: string; announce: string[]; numPeers: number; ready: boolean; wires: number; progress: number }> {
-    return [...this.joined.entries()].map(([mediaId, torrent]) => ({
-      mediaId,
-      progress: torrent.progress,
-      announce: Array.isArray((torrent as unknown as { announce?: string[] }).announce) ? (torrent as unknown as { announce: string[] }).announce : [],
-      numPeers: torrent.numPeers,
-      ready: !!torrent.ready,
-      wires: torrent.wires?.length ?? 0,
-    }));
+  debugSwarm(): Array<{ mediaId: string; announce: string[]; numPeers: number; ready: boolean; wires: number; progress: number; trackers: TrackerStatus[] }> {
+    return [...this.joined.entries()].map(([mediaId, torrent]) => {
+      let peerCounts = new Map<string, number>();
+      try { peerCounts = trackerPeerCounts(torrent.discovery); } catch { /* counts stay unknown */ }
+      const states = this.trackerStates.get(torrent);
+      return {
+        mediaId,
+        progress: torrent.progress,
+        announce: Array.isArray((torrent as unknown as { announce?: string[] }).announce) ? (torrent as unknown as { announce: string[] }).announce : [],
+        numPeers: torrent.numPeers,
+        ready: !!torrent.ready,
+        wires: torrent.wires?.length ?? 0,
+        // Announce URLs the tracker-state map has not seen yet (the list grows
+        // when parsed torrent data lands) are pending by definition.
+        trackers: this.announceUrlsOf(torrent).map((url) => ({
+          url,
+          state: states?.get(url) ?? 'pending',
+          peers: trackerPeerCountFor(peerCounts, url),
+        })),
+      };
+    });
   }
 
   getPeers(): Array<{ mediaId: string; peerId: string; type: string }> {
@@ -355,6 +535,7 @@ export class TorrentMedia {
     video.load();
     this.joined.clear();
     this.seeded.clear();
+    this.trackerStates.clear();
     this.client?.destroy();
     this.client = null;
     this.server = null;

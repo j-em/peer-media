@@ -366,6 +366,7 @@ export function createPeerMediaSession(options: SessionOptions) {
     subscribe(listener: () => void) { listeners.add(listener); return () => listeners.delete(listener); },
     getStats: () => ({ ...transport.getStats(), controlRttMs: minRtt === Infinity ? null : minRtt, controlClockOffsetMs: offset }),
     getPeers: () => transport.getPeers(),
+    getPeerStats: () => links.peerStats(),
     debugSwarm: () => transport.debugSwarm(),
   };
 }

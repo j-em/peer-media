@@ -2,6 +2,109 @@ import type { RoomView, Signal, SignalEnvelope } from './rendezvous';
 
 type Link = { pc: RTCPeerConnection; channel?: RTCDataChannel; ice: RTCIceCandidateInit[]; work: Promise<void>; watchdog?: ReturnType<typeof setTimeout> };
 
+/** Diagnostics view of one live control link, for a host network inspector. */
+export type PeerStat = {
+  peerId: string;
+  connectionState: string;
+  iceConnectionState: string;
+  dataChannelState: string | null;
+  pair: {
+    localType: string | null;
+    remoteType: string | null;
+    protocol: string | null;
+    rttMs: number | null;
+    packetsLost: number | null;
+  } | null;
+};
+
+/** Plain candidate stats only: what `RTCPeerConnection.getStats()` is reduced to, so the summarizer needs no RTC objects. */
+export type PeerStatInput = {
+  type?: string;
+  id?: string;
+  localId?: string;
+  remoteId?: string;
+  nominated?: boolean;
+  state?: string;
+  candidateType?: string;
+  protocol?: string;
+  currentRoundTripTime?: number;
+  packetsLost?: number;
+};
+
+/** Synchronous link states the summarizer carries through untouched. */
+export type PeerLinkStates = {
+  connectionState: string;
+  iceConnectionState: string;
+  dataChannelState: string | null;
+};
+
+function finiteNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function stringOrNull(value: unknown): string | null {
+  return typeof value === 'string' ? value : null;
+}
+
+/**
+ * Summarize one peer's stats report into a `PeerStat`. Pure: the nominated
+ * candidate-pair (preferring a succeeded one) is resolved against the local
+ * and remote candidate stats by id. Missing or non-numeric fields become
+ * null, never NaN.
+ */
+export function summarizePeerStat(
+  peerId: string,
+  states: PeerLinkStates,
+  stats: Iterable<PeerStatInput>,
+): PeerStat {
+  const entries = [...stats];
+  const byId = new Map<string, PeerStatInput>();
+  for (const entry of entries) {
+    if (entry && typeof entry.id === 'string') byId.set(entry.id, entry);
+  }
+  const pairs = entries.filter((entry) => entry?.type === 'candidate-pair' && entry.nominated === true);
+  const pairStat = pairs.find((entry) => entry.state === 'succeeded') ?? pairs[0];
+  if (!pairStat) {
+    return { peerId, ...states, pair: null };
+  }
+  const local = pairStat.localId ? byId.get(pairStat.localId) : undefined;
+  const remote = pairStat.remoteId ? byId.get(pairStat.remoteId) : undefined;
+  const rtt = finiteNumber(pairStat.currentRoundTripTime);
+  return {
+    peerId,
+    ...states,
+    pair: {
+      localType: stringOrNull(local?.candidateType),
+      remoteType: stringOrNull(remote?.candidateType),
+      protocol: stringOrNull(pairStat.protocol) ?? stringOrNull(local?.protocol) ?? stringOrNull(remote?.protocol),
+      rttMs: rtt === null ? null : Math.round(rtt * 1000),
+      packetsLost: finiteNumber(pairStat.packetsLost),
+    },
+  };
+}
+
+function plainStats(report: RTCStatsReport): PeerStatInput[] {
+  const out: PeerStatInput[] = [];
+  for (const entry of report.values()) {
+    // Pick by name: stat objects are not reliably spreadable across browsers,
+    // and this TS lib's RTC stat types do not name every field we read.
+    const stat = entry as unknown as PeerStatInput;
+    out.push({
+      type: stat.type,
+      id: stat.id,
+      localId: stat.localId,
+      remoteId: stat.remoteId,
+      nominated: stat.nominated,
+      state: stat.state,
+      candidateType: stat.candidateType,
+      protocol: stat.protocol,
+      currentRoundTripTime: stat.currentRoundTripTime,
+      packetsLost: stat.packetsLost,
+    });
+  }
+  return out;
+}
+
 /** One ordered, reliable control channel per viewer. Only the coordinator offers. */
 export class ControlLinks {
   private links = new Map<string, Link>();
@@ -114,6 +217,30 @@ export class ControlLinks {
     const channel = this.links.get(peer)?.channel;
     if (channel?.readyState !== 'open' || channel.bufferedAmount > 65536) return false;
     try { channel.send(JSON.stringify({ v: 1, ...message })); return true; } catch { return false; }
+  }
+
+  /**
+   * Snapshot every live link's WebRTC stats. A peer whose connection is
+   * closed or whose `getStats()` rejects still appears, with the states
+   * read synchronously and `pair: null`; one bad peer never fails the call.
+   */
+  async peerStats(): Promise<PeerStat[]> {
+    const snapshot = [...this.links.entries()];
+    return Promise.all(snapshot.map(async ([peerId, link]) => {
+      let states: PeerLinkStates = { connectionState: 'closed', iceConnectionState: 'closed', dataChannelState: null };
+      try {
+        states = {
+          connectionState: link.pc.connectionState,
+          iceConnectionState: link.pc.iceConnectionState,
+          dataChannelState: link.channel?.readyState ?? null,
+        };
+      } catch { /* keep the closed defaults above */ }
+      try {
+        return summarizePeerStat(peerId, states, plainStats(await link.pc.getStats()));
+      } catch {
+        return summarizePeerStat(peerId, states, []);
+      }
+    }));
   }
 
   private fail(peer: string, link: Link) {

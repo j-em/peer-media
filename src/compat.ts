@@ -39,6 +39,34 @@ export function compatOf(outcome: ProbeOutcome, codec: string): Compat {
   return { ok: true, silent: false, warning: null };
 }
 
+/** The compat verdict plus everything the probe element measured, for a host inspector. */
+export type DetailedProbeResult = {
+  compat: Compat;
+  outcome: ProbeOutcome & { videoWidth: number; videoHeight: number; codec: string };
+};
+
+/**
+ * Assemble a `DetailedProbeResult` from a probe outcome, the element's
+ * dimensions and the codec label. Pure and DOM-free; dimensions the
+ * element never got (non-finite or non-positive) read as 0.
+ */
+export function assembleProbeResult(
+  outcome: ProbeOutcome,
+  videoWidth: number,
+  videoHeight: number,
+  codec: string,
+): DetailedProbeResult {
+  return {
+    compat: compatOf(outcome, codec),
+    outcome: {
+      ...outcome,
+      videoWidth: Number.isFinite(videoWidth) && videoWidth > 0 ? videoWidth : 0,
+      videoHeight: Number.isFinite(videoHeight) && videoHeight > 0 ? videoHeight : 0,
+      codec,
+    },
+  };
+}
+
 type TrackCapable = HTMLVideoElement & { audioTracks?: ArrayLike<unknown>; webkitAudioTracks?: ArrayLike<unknown> };
 
 /**
@@ -74,11 +102,15 @@ function whenFirstFrame(video: HTMLVideoElement, timeoutMs: number): Promise<voi
   });
 }
 
-/**
- * Decode the picked file in a detached element: metadata, a first frame, a duration
- * and the audio track list. Bounded by COMPAT_TIMEOUT_MS, and it never rejects.
- */
-export async function probeLocalFile(file: File, timeoutMs = COMPAT_TIMEOUT_MS): Promise<Compat> {
+/** Everything one detached-element probe measures; the shared core of both probe entry points. */
+type ProbeMeasurement = {
+  outcome: ProbeOutcome;
+  videoWidth: number;
+  videoHeight: number;
+  codec: string;
+};
+
+async function probeElement(file: File, timeoutMs: number): Promise<ProbeMeasurement> {
   const video = document.createElement('video');
   video.preload = 'auto';
   video.muted = true;
@@ -89,19 +121,43 @@ export async function probeLocalFile(file: File, timeoutMs = COMPAT_TIMEOUT_MS):
     video.src = url;
     video.load();
     await whenFirstFrame(video, timeoutMs);
-    return compatOf(
-      {
+    return {
+      outcome: {
         readyState: video.readyState,
         duration: video.duration,
         errorCode: video.error ? video.error.code : null,
         audioTrackCount: audioTrackCountOf(video),
       },
-      codecLabel(file),
-    );
+      videoWidth: video.videoWidth,
+      videoHeight: video.videoHeight,
+      codec: codecLabel(file),
+    };
   } finally {
     video.pause();
     video.removeAttribute('src');
     video.load();
     if (url) URL.revokeObjectURL(url);
   }
+}
+
+/**
+ * Decode the picked file in a detached element: metadata, a first frame, a duration
+ * and the audio track list. Bounded by COMPAT_TIMEOUT_MS, and it never rejects.
+ */
+export async function probeLocalFile(file: File, timeoutMs = COMPAT_TIMEOUT_MS): Promise<Compat> {
+  const measured = await probeElement(file, timeoutMs);
+  return compatOf(measured.outcome, measured.codec);
+}
+
+/**
+ * Same bounded detached-element probe as `probeLocalFile`, but the caller also
+ * gets the raw measurements (dimensions, codec label, error code, track
+ * count) next to the verdict — for a host network/video inspector.
+ */
+export async function probeLocalFileDetailed(
+  file: File,
+  timeoutMs = COMPAT_TIMEOUT_MS,
+): Promise<{ compat: Compat; outcome: ProbeOutcome & { videoWidth: number; videoHeight: number; codec: string } }> {
+  const measured = await probeElement(file, timeoutMs);
+  return assembleProbeResult(measured.outcome, measured.videoWidth, measured.videoHeight, measured.codec);
 }
