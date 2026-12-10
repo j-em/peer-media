@@ -1,5 +1,5 @@
 {
-  "name": "peer-media",
+  "name": "@j-em/peer-media",
   "version": "0.1.0",
   "type": "module",
   "description": "Peer-shared video and synchronized playback session for the browser.",
