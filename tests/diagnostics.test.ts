@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'bun:test';
+import { EventEmitter } from 'node:events';
 import { createPeerMediaSession, summarizePeerStat, type PeerStatInput, type Rendezvous } from '../src/index';
 import { ControlLinks } from '../src/controlLinks';
 import {
   applyTrackerAnnounce,
   applyTrackerWarning,
   createTrackerStates,
-  trackerPeerCounts,
+  TorrentMedia,
+  trackerOfferCounts,
+  TrackerStateTracker,
 } from '../src/TorrentMedia';
 
 const states = { connectionState: 'connected', iceConnectionState: 'completed', dataChannelState: 'open' };
@@ -136,17 +139,25 @@ describe('tracker state derivation', () => {
     expect([...afterOk.values()]).toEqual(['ok', 'ok']);
   });
 
-  it('keeps an attributed error when a later announce clears the pending rest', () => {
+  it('recovers from an attributed error on a later announce', () => {
     const warned = applyTrackerWarning(createTrackerStates(urls), 'wss://tracker-a.example refused');
+    expect(warned.get('wss://tracker-a.example')).toBe('error');
     const announced = applyTrackerAnnounce(warned);
-    expect(announced.get('wss://tracker-a.example')).toBe('error');
+    expect(announced.get('wss://tracker-a.example')).toBe('ok');
     expect(announced.get('wss://tracker-b.example')).toBe('ok');
+  });
+
+  it('recovers from unattributed errors on a later announce too', () => {
+    const warned = applyTrackerWarning(createTrackerStates(urls), new Error('Connection error: socket closed'));
+    expect([...warned.values()]).toEqual(['error', 'error']);
+    const announced = applyTrackerAnnounce(warned);
+    expect([...announced.values()]).toEqual(['ok', 'ok']);
   });
 });
 
-describe('trackerPeerCounts', () => {
+describe('trackerOfferCounts', () => {
   it('reads websocket tracker offer counts defensively', () => {
-    const counts = trackerPeerCounts({
+    const counts = trackerOfferCounts({
       tracker: {
         _trackers: [
           { announceUrl: 'wss://tracker-a.example', peers: { one: {}, two: {} } },
@@ -160,9 +171,150 @@ describe('trackerPeerCounts', () => {
   });
 
   it('never throws on absent internals', () => {
-    expect(trackerPeerCounts(null).size).toBe(0);
-    expect(trackerPeerCounts(undefined).size).toBe(0);
-    expect(trackerPeerCounts({}).size).toBe(0);
-    expect(trackerPeerCounts({ tracker: null }).size).toBe(0);
+    expect(trackerOfferCounts(null).size).toBe(0);
+    expect(trackerOfferCounts(undefined).size).toBe(0);
+    expect(trackerOfferCounts({}).size).toBe(0);
+    expect(trackerOfferCounts({ tracker: null }).size).toBe(0);
+  });
+});
+
+class FakeTorrent extends EventEmitter {
+  destroyed = false;
+  constructor(public announce: string[], public discovery: unknown = undefined) { super(); }
+  destroy() { this.destroyed = true; }
+}
+
+const trackerUrls = ['wss://tracker-a.example', 'wss://tracker-b.example'];
+
+describe('TrackerStateTracker wiring', () => {
+  it('pending -> ok on announce, warning attribution, then error recovery on announce', () => {
+    const trackers = new TrackerStateTracker(trackerUrls);
+    const torrent = new FakeTorrent(trackerUrls);
+    trackers.track(torrent);
+    expect(trackers.statusesFor(torrent).map((status) => status.state)).toEqual(['pending', 'pending']);
+
+    torrent.emit('trackerAnnounce');
+    expect(trackers.statusesFor(torrent).map((status) => status.state)).toEqual(['ok', 'ok']);
+
+    torrent.emit('warning', new Error('failed to reach wss://tracker-b.example (timeout)'));
+    expect(trackers.statusesFor(torrent).map((status) => status.state)).toEqual(['ok', 'error']);
+
+    torrent.emit('trackerAnnounce');
+    expect(trackers.statusesFor(torrent).map((status) => status.state)).toEqual(['ok', 'ok']);
+  });
+
+  it('an unattributed error while pending recovers on the next announce', () => {
+    const trackers = new TrackerStateTracker(trackerUrls);
+    const torrent = new FakeTorrent(trackerUrls);
+    trackers.track(torrent);
+    torrent.emit('error', new Error('Connection error: socket closed'));
+    expect(trackers.statusesFor(torrent).map((status) => status.state)).toEqual(['error', 'error']);
+    torrent.emit('trackerAnnounce');
+    expect(trackers.statusesFor(torrent).map((status) => status.state)).toEqual(['ok', 'ok']);
+  });
+
+  it('reports peersOffered from discovery offer counts, with no peers field', () => {
+    const trackers = new TrackerStateTracker(trackerUrls);
+    const torrent = new FakeTorrent(trackerUrls, {
+      tracker: { _trackers: [{ announceUrl: trackerUrls[0], peers: { offer1: {}, offer2: {} } }] },
+    });
+    trackers.track(torrent);
+    const [first, second] = trackers.statusesFor(torrent);
+    expect(first).toEqual({ url: trackerUrls[0], state: 'pending', peersOffered: 2 });
+    expect(second?.peersOffered).toBeNull();
+    expect(first && 'peers' in first).toBe(false);
+  });
+
+  it('untrack drops state, later events do not resurrect it, and clear drops everything', () => {
+    const trackers = new TrackerStateTracker(trackerUrls);
+    const dropped = new FakeTorrent(trackerUrls);
+    const kept = new FakeTorrent(trackerUrls);
+    trackers.track(dropped);
+    trackers.track(kept);
+
+    trackers.untrack(dropped);
+    expect(trackers.has(dropped)).toBe(false);
+    dropped.emit('trackerAnnounce');
+    dropped.emit('warning', new Error('wss://tracker-a.example down'));
+    expect(trackers.has(dropped)).toBe(false);
+    expect(trackers.has(kept)).toBe(true);
+
+    trackers.clear();
+    expect(trackers.has(kept)).toBe(false);
+  });
+
+  it('discarding a duplicate candidate leaves the existing torrent tracked and unaffected', () => {
+    const trackers = new TrackerStateTracker(trackerUrls);
+    const existing = new FakeTorrent(trackerUrls);
+    const duplicate = new FakeTorrent(trackerUrls);
+    trackers.track(existing);
+    trackers.track(duplicate);
+    duplicate.emit('trackerAnnounce');
+
+    duplicate.destroy();
+    trackers.untrack(duplicate);
+    expect(trackers.has(duplicate)).toBe(false);
+    expect(trackers.has(existing)).toBe(true);
+    expect(trackers.statusesFor(existing).map((status) => status.state)).toEqual(['pending', 'pending']);
+
+    duplicate.emit('warning', new Error('wss://tracker-a.example down'));
+    existing.emit('trackerAnnounce');
+    expect(trackers.statusesFor(existing).map((status) => status.state)).toEqual(['ok', 'ok']);
+  });
+});
+
+describe('TorrentMedia tracker wiring', () => {
+  function fixture() {
+    const video = { pause() {}, removeAttribute() {}, load() {} } as unknown as HTMLVideoElement;
+    return new TorrentMedia({ video: () => video, trackerUrls, serviceWorkerUrl: '/webtorrent-sw.js' });
+  }
+
+  it('drives debugSwarm trackers from torrent events and clears them on dispose', () => {
+    const transport = fixture();
+    const torrent = new FakeTorrent(trackerUrls, {
+      tracker: { _trackers: [{ announceUrl: trackerUrls[0], peers: { offer1: {} } }] },
+    });
+    const priv = transport as unknown as {
+      joined: Map<string, unknown>;
+      trackerStates: TrackerStateTracker;
+      trackTorrent(torrent: unknown): void;
+    };
+    priv.joined.set('a'.repeat(40), torrent);
+    priv.trackTorrent(torrent);
+
+    expect(transport.debugSwarm()[0]?.trackers).toEqual([
+      { url: trackerUrls[0], state: 'pending', peersOffered: 1 },
+      { url: trackerUrls[1], state: 'pending', peersOffered: null },
+    ]);
+
+    torrent.emit('trackerAnnounce');
+    torrent.emit('warning', new Error(`down ${trackerUrls[1]}`));
+    expect(transport.debugSwarm()[0]?.trackers.map((status) => status.state)).toEqual(['ok', 'error']);
+
+    torrent.emit('trackerAnnounce');
+    expect(transport.debugSwarm()[0]?.trackers.map((status) => status.state)).toEqual(['ok', 'ok']);
+
+    transport.dispose();
+    expect(transport.debugSwarm()).toEqual([]);
+    expect(priv.trackerStates.has(torrent)).toBe(false);
+  });
+
+  it('seedOnce untracks the duplicate candidate when seeding resolves to the existing torrent', async () => {
+    const transport = fixture();
+    const existing = new FakeTorrent(trackerUrls);
+    const candidate = new FakeTorrent(trackerUrls);
+    const client = {
+      seed(_file: File, _options: unknown, onseed: (torrent: FakeTorrent) => void) {
+        queueMicrotask(() => onseed(existing));
+        return candidate;
+      },
+    };
+    const priv = transport as unknown as {
+      seedOnce(client: unknown, file: File, signal: AbortSignal): Promise<FakeTorrent>;
+      trackerStates: TrackerStateTracker;
+    };
+    const resolved = await priv.seedOnce(client, new File(['x'], 'clip.webm'), new AbortController().signal);
+    expect(resolved).toBe(existing);
+    expect(priv.trackerStates.has(candidate)).toBe(false);
   });
 });
