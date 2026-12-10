@@ -6,7 +6,7 @@ const media = { mediaId: hash, magnetURI: `magnet:?xt=urn:btih:${hash}`, filenam
 
 function fixture() {
   const video = { pause() {}, removeAttribute() {}, load() {} } as unknown as HTMLVideoElement;
-  const transport = new TorrentMedia({ video: () => video, trackerUrl: 'ws://localhost:8000', serviceWorkerUrl: '/webtorrent-sw.js' });
+  const transport = new TorrentMedia({ video: () => video, trackerUrls: ['ws://localhost:8000'], serviceWorkerUrl: '/webtorrent-sw.js' });
   return transport;
 }
 

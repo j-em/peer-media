@@ -12,7 +12,7 @@ export class PeerMediaError extends Error {
 export type SessionOptions = {
   video: HTMLVideoElement;
   rendezvous: Rendezvous;
-  trackerUrl: string;
+  trackerUrls: string[];
   iceServers?: RTCIceServer[];
   serviceWorkerUrl: string;
   canControl(context: { peerId: string; action: MediaAction; room: string; policyRevision: number }): boolean;

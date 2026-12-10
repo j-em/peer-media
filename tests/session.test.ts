@@ -5,7 +5,7 @@ function setup(canControl = () => true) {
   let listeners: Parameters<Rendezvous['connect']>[1];
   const rendezvous: Rendezvous = { connect(_room, handlers) { listeners = handlers; return { send() {}, close() {} }; } };
   const video = { pause() {}, load() {}, removeAttribute() {}, playbackRate: 1 } as unknown as HTMLVideoElement;
-  const session = createPeerMediaSession({ video, rendezvous, canControl, trackerUrl: 'ws://localhost:8000', serviceWorkerUrl: '/webtorrent-sw.js' });
+  const session = createPeerMediaSession({ video, rendezvous, canControl, trackerUrls: ['ws://localhost:8000'], serviceWorkerUrl: '/webtorrent-sw.js' });
   const view: RoomView = { room: 'room', self: 'a', roster: ['a'], incarnation: 'one', revision: 1, term: 1, policyRevision: 1 };
   return { session, view, listeners: () => listeners };
 }

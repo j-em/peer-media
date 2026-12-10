@@ -7,7 +7,7 @@ import { probeLocalFile, type Compat } from './compat';
 
 export type TorrentMediaOptions = {
   video: () => HTMLVideoElement;
-  trackerUrl: string;
+  trackerUrls: string[];
   iceServers?: RTCIceServer[];
   serviceWorkerUrl: string;
 };
@@ -106,7 +106,7 @@ export class TorrentMedia {
       const { default: WebTorrent } = await import('webtorrent/dist/webtorrent.min.js');
       signal.throwIfAborted();
       if (this.client) return this.client;
-      this.client = new WebTorrent({ tracker: { announce: [this.options.trackerUrl], rtcConfig: { iceServers: this.options.iceServers ?? [] } } });
+      this.client = new WebTorrent({ tracker: { announce: this.options.trackerUrls, rtcConfig: { iceServers: this.options.iceServers ?? [] } } });
       // WebTorrent emits 'error' for e.g. re-seeding a file already in the client;
       // without a listener that becomes an unhandled page error.
       const client = this.client;
@@ -192,7 +192,7 @@ export class TorrentMedia {
   private seedOnce(client: WebTorrent, file: File, signal: AbortSignal): Promise<Torrent> {
     let candidate: Torrent | undefined;
     return bounded<Torrent>(signal, 120_000, 'File seeding timed out', (resolve, reject) => {
-      candidate = client.seed(file, { announce: [this.options.trackerUrl] }, resolve);
+      candidate = client.seed(file, { announce: this.options.trackerUrls }, resolve);
       candidate.on('error', reject);
     }).catch((error) => { candidate?.destroy(); throw error; });
   }
@@ -224,7 +224,7 @@ export class TorrentMedia {
       const torrent = await bounded<Torrent>(signal, 25_000, 'No peer/metadata yet. Ask the sharer to stay online.', (resolve, reject) => {
         // The descriptor is sanitized to its infohash and name, so the tracker this
         // client is configured with is the only announce list a join ever uses.
-        candidate = this.client!.add(magnet, { announce: [this.options.trackerUrl] }, resolve);
+        candidate = this.client!.add(magnet, { announce: this.options.trackerUrls }, resolve);
         candidate.on('error', reject);
       }).catch((error) => { candidate?.destroy(); throw error; });
       signal.throwIfAborted();

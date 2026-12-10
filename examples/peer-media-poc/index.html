@@ -17,7 +17,7 @@
   const { trackerPort } = await (await fetch('/config.json')).json();
   const session = createPeerMediaSession({
     video, rendezvous: createWebSocketRendezvous(`ws://${location.host}/signal`),
-    trackerUrl: `ws://${location.hostname}:${trackerPort}`, iceServers: [],
+    trackerUrls: [`ws://${location.hostname}:${trackerPort}`], iceServers: [],
     serviceWorkerUrl: '/webtorrent-sw.js', canControl: () => true,
   });
   // Debug access is opt-in (?debug=1): the probe opens it, players never see a live session on window.

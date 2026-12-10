@@ -12,7 +12,7 @@ import { createPeerMediaSession } from './peer-media.js';
 const session = createPeerMediaSession({
   video: document.querySelector('video'),
   rendezvous, // your room transport: connect(room, {view, signal}) -> {send, close}
-  trackerUrl: 'ws://localhost:8000',
+  trackerUrls: ['wss://tracker.openwebtorrent.com', 'wss://tracker.webtorrent.dev'],
   serviceWorkerUrl: '/webtorrent-sw.js',
   iceServers: [],
   canControl: ({ peerId, room, policyRevision }) => /* your room policy */,
