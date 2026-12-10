@@ -1,0 +1,34 @@
+{
+  "name": "peer-media",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Peer-shared video and synchronized playback session for the browser.",
+  "files": ["dist"],
+  "main": "./dist/peer-media.js",
+  "module": "./dist/peer-media.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/peer-media.js"
+    },
+    "./rendezvous": {
+      "types": "./dist/rendezvous.d.ts",
+      "import": "./dist/rendezvous.js"
+    },
+    "./room": {
+      "types": "./dist/mediaRoom.d.ts",
+      "import": "./dist/mediaRoom.js"
+    }
+  },
+  "scripts": {
+    "build": "bun build.ts && tsc -p tsconfig.json",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "webtorrent": "^3.0.21"
+  },
+  "devDependencies": {
+    "typescript": "^7.0.2"
+  }
+}
