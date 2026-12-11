@@ -17,6 +17,10 @@ jobs:
           scope: '@j-em'
       - run: bun install --frozen-lockfile
       - run: bun run build
+      - name: Verify tag matches version
+        run: |
+          VERSION="v$(node -p "require('./package.json').version")"
+          if [ "$VERSION" != "$GITHUB_REF_NAME" ]; then echo "Tag $GITHUB_REF_NAME != package version $VERSION"; exit 1; fi
       - run: npm publish
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
